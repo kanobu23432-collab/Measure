@@ -1,0 +1,546 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>План по замерам</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;font:15px/1.4 system-ui,sans-serif;color:#17222c;display:flex;flex-direction:column;height:100dvh}
+header,footer{display:flex;flex-wrap:wrap;gap:6px;padding:8px;background:#e9eef2;align-items:center}
+button,input{font:inherit;padding:7px 10px;border:1px solid #c5d1da;border-radius:6px;background:#fff;color:inherit}
+button.on{background:#17222c;color:#fff}
+#len{width:110px;font-size:20px;text-align:right}
+canvas{flex:1;min-height:0;width:100%;touch-action:none;cursor:crosshair}
+details{flex-basis:100%;max-height:40vh;overflow:auto}
+.row{display:flex;gap:6px;flex-wrap:wrap}
+p{margin:6px 0}#st{flex-basis:100%}
+pre{font-size:11px;max-height:80px;overflow:auto;white-space:pre-wrap;word-break:break-all}
+</style></head><body>
+<header>
+<button id="profile">Профиль</button><button id="scan">Скан</button><button data-t="rect">Комната</button><button data-t="wall">Стены</button><button data-t="select">Выбор</button><button data-t="door">Дверь</button><button data-t="win">Окно</button>
+<button id="undo">Отменить</button><button id="redo">Вернуть</button><button id="del">Удалить</button><button id="fit">Весь план</button><button id="svg">Скачать SVG</button><button id="dxf">Скачать DXF (1:1)</button>
+<label><input type="checkbox" id="ortho" checked> Прямые углы</label>
+</header>
+<canvas id="cv"></canvas>
+<div id="sc" hidden style="position:fixed;inset:0;background:#fff;z-index:5;flex-direction:column">
+<div style="display:flex;flex-wrap:wrap;gap:6px;padding:8px;background:#e9eef2;align-items:center">
+<button id="sgo">Старт / стоп</button><button id="sone">Точка</button><button id="sundo">Убрать точку</button><button id="sclear">Очистить</button><button id="splan">В план</button><button id="sclose">Закрыть</button>
+<label>Угол: <select id="ssrc"><option value="phone">датчик телефона</option><option value="step">шаг вручную</option></select></label>
+<label>Шаг° <input id="sstep" type="number" value="15" style="width:70px"></label>
+<label>Высота, м <input id="sh" inputmode="decimal" value="2.7" style="width:70px"></label>
+<span id="sinfo" style="flex-basis:100%"></span></div>
+<canvas id="scv" style="flex:1;min-height:0;width:100%"></canvas></div>
+<div id="prof" hidden style="position:fixed;inset:0;background:#fff;z-index:5;flex-direction:column">
+<div style="display:flex;flex-wrap:wrap;gap:6px;padding:8px;background:#e9eef2;align-items:center">
+<button id="pshot" hidden>Замерить</button><button id="pgo" hidden>Начать запись</button><button id="pundo">Убрать точку</button><button id="pclear">Очистить</button><button id="pdxf">DXF (1:1)</button><button id="pclose">К плану</button>
+<label><input type="checkbox" id="pinv"> Перевернуть угол</label><span id="pinfo" style="flex-basis:100%"></span></div>
+<canvas id="pcv" style="flex:1;min-height:0;width:100%"></canvas></div>
+<footer>
+<input id="len" inputmode="decimal" placeholder="м"><button id="shot">Замерить</button><button id="live">Непрерывно</button><button id="apply">Задать длину</button><button id="done">Закончить стены</button>
+<details><summary>Дальномер по Bluetooth</summary>
+<div class="row"><input id="uuid" placeholder="uuid" style="width:100%"><input id="devid" placeholder="Device ID" style="width:100%"><input id="key" type="password" placeholder="local_key" style="width:100%"><button id="ble">Подключить</button></div>
+<p id="st">Заполните поля данными из Tuya и нажмите «Подключить».</p>
+<pre id="log"></pre>
+</details>
+</footer>
+<script>
+const $=id=>document.getElementById(id),cv=$('cv'),g=cv.getContext('2d');
+let S=[],O=[],undo=[],redo=[],tool='wall',draft=null,sel=null,cur=null,view={x:-1,y:-1,k:70},down=null,pts=new Map(),pinch=null;
+try{const d=JSON.parse(localStorage.plan2||'null');if(d){S=d.S;O=d.O}else{
+  const old=JSON.parse(localStorage.plan||'[]');if(old.length){const p=[[0,0]];for(const w of old){const [x,y]=p[p.length-1],r=w.a*Math.PI/180;p.push([x+w.l*Math.cos(r),y+w.l*Math.sin(r)])}S=[{p,c:false,m:[]}]}}}catch(e){}
+const snap=()=>JSON.stringify({S,O}),load=s=>{({S,O}=JSON.parse(s));sel=draft=null;draw()};
+const commit=()=>{undo.push(snap());redo=[]};
+const num=s=>parseFloat(String(s).replace(',','.'));
+const dist=(a,b)=>Math.hypot(b[0]-a[0],b[1]-a[1]);
+const count=s=>s.c?s.p.length:s.p.length-1;
+const ends=(s,i)=>[s.p[i],s.p[(i+1)%s.p.length]];
+const scr=p=>[(p[0]-view.x)*view.k,(p[1]-view.y)*view.k];
+const world=e=>{const r=cv.getBoundingClientRect();return [(e.clientX-r.left)/view.k+view.x,(e.clientY-r.top)/view.k+view.y]};
+const near=(a,b,px=14)=>dist(a,b)*view.k<px;
+
+function snapPoint(p,from){
+  for(const s of draft?[...S,draft]:S)for(const q of s.p)if(q!==from&&near(p,q))return [...q];
+  let [x,y]=p.map(v=>Math.round(v*20)/20);
+  if(from&&$('ortho').checked){Math.abs(x-from[0])>Math.abs(y-from[1])?y=from[1]:x=from[0]}
+  return [x,y];
+}
+function hit(p){
+  let best=null,d=14/view.k;
+  S.forEach((s,si)=>{
+    s.p.forEach((q,i)=>{if(near(p,q))best={si,v:i},d=0});
+    for(let i=0;i<count(s)&&d;i++){
+      const [a,b]=ends(s,i),vx=b[0]-a[0],vy=b[1]-a[1],t=Math.max(0,Math.min(1,((p[0]-a[0])*vx+(p[1]-a[1])*vy)/(vx*vx+vy*vy||1)));
+      const dd=dist(p,[a[0]+vx*t,a[1]+vy*t]);if(dd<d)d=dd,best={si,w:i,t};
+    }
+  });
+  return best;
+}
+// Задаёт длину стены. Всё, что лежит дальше её конца, сдвигается, поэтому прямые углы сохраняются
+function setLength(si,i,len){
+  const s=S[si],[a,b]=ends(s,i),l=dist(a,b);if(!l||!(len>0))return;
+  const u=[(b[0]-a[0])/l,(b[1]-a[1])/l],edge=b[0]*u[0]+b[1]*u[1],k=len-l;
+  const ortho=Math.abs(u[0])>.999||Math.abs(u[1])>.999;
+  for(const q of ortho?s.p.filter(q=>q[0]*u[0]+q[1]*u[1]>edge-.001):[b]){q[0]+=u[0]*k;q[1]+=u[1]*k}
+  (s.m=s.m||[])[i]=true;
+}
+function onMeasure(m){
+  $('len').value=m.toFixed(3);
+  if(scanOn){got++;scanPoint(m);return}
+  if(profOn){$('pinfo').textContent='Это замер без угла. Включите режим «по Пифагору» и замерьте кнопкой на приборе.';return}
+  if(live){got++;status('Сейчас: '+m.toFixed(3)+' м. Нажмите «Задать длину», чтобы записать.');return}
+  if(draft){
+    const n=draft.p.length,a=draft.p[n-1];
+    const c=cur&&dist(a,cur)>.01?cur:[a[0]+1,a[1]],l=dist(a,c);
+    draft.p.push([a[0]+(c[0]-a[0])/l*m,a[1]+(c[1]-a[1])/l*m]);(draft.m=draft.m||[])[n-1]=true;cur=null;
+    status('Стена '+m.toFixed(3)+' м добавлена.');
+  }else if(sel&&sel.w!==undefined){
+    commit();setLength(sel.si,sel.w,m);
+    sel={si:sel.si,w:(sel.w+1)%count(S[sel.si])};
+    status('Записано '+m.toFixed(3)+' м. Выделена следующая стена.');
+  }else status('Замер '+m.toFixed(3)+' м. Выберите стену, чтобы записать его.');
+  draw();
+}
+function finish(close){
+  if(draft&&draft.p.length>1){commit();draft.c=close&&draft.p.length>2;S.push(draft)}
+  draft=cur=null;draw();
+}
+function label(t,x,y,color,a=0){
+  g.save();g.translate(x,y);if(a>Math.PI/2)a-=Math.PI;if(a<-Math.PI/2)a+=Math.PI;g.rotate(a);
+  g.lineWidth=4;g.strokeStyle='#fff';g.strokeText(t,0,0);g.fillStyle=color;g.fillText(t,0,0);g.restore();
+}
+function line(a,b,w,c){g.beginPath();g.moveTo(...a);g.lineTo(...b);g.lineWidth=w;g.strokeStyle=c;g.stroke()}
+function paint(W,H){
+  g.fillStyle='#fff';g.fillRect(0,0,W,H);
+  const step=view.k>30?.5:1;
+  for(let x=Math.ceil(view.x/step)*step;(x-view.x)*view.k<W;x+=step)line(scr([x,view.y]),[(x-view.x)*view.k,H],1,x%1?'#f0f3f5':'#dde4ea');
+  for(let y=Math.ceil(view.y/step)*step;(y-view.y)*view.k<H;y+=step)line([0,(y-view.y)*view.k],[W,(y-view.y)*view.k],1,y%1?'#f0f3f5':'#dde4ea');
+  g.font='13px system-ui';g.textAlign='center';g.textBaseline='middle';g.lineCap='square';
+  const all=draft?[...S,{...draft,c:false}]:S;
+  all.forEach((s,si)=>{
+    for(let i=0;i<count(s);i++){
+      const [a,b]=ends(s,i).map(scr);
+      line(a,b,Math.max(5,.1*view.k),sel&&sel.si===si&&sel.w===i?'#c5221f':'#17222c');
+    }
+  });
+  for(const o of O){
+    const s=S[o.s];if(!s||o.i>=count(s))continue;
+    const [a,b]=ends(s,o.i),l=dist(a,b),u=[(b[0]-a[0])/l,(b[1]-a[1])/l],w=Math.min(o.w,l),c=Math.max(w/2,Math.min(l-w/2,o.t*l));
+    const at=d=>scr([a[0]+u[0]*d,a[1]+u[1]*d]),p=at(c-w/2),q=at(c+w/2),an=Math.atan2(u[1],u[0]);
+    g.lineCap='butt';line(p,q,Math.max(7,.12*view.k),'#fff');
+    if(o.type==='win'){line(p,q,6,'#2878b5');line(p,q,2,'#fff')}
+    else{g.beginPath();g.moveTo(...p);g.arc(...p,w*view.k,an,an+Math.PI/2);g.closePath();g.lineWidth=1.5;g.strokeStyle='#17222c';g.stroke()}
+    g.lineCap='square';
+  }
+  all.forEach(s=>{
+    for(let i=0;i<count(s);i++){
+      const [a,b]=ends(s,i),p=scr(a),q=scr(b),an=Math.atan2(q[1]-p[1],q[0]-p[0]);
+      label(dist(a,b).toFixed(2),(p[0]+q[0])/2+Math.sin(an)*14,(p[1]+q[1])/2-Math.cos(an)*14,s.m&&s.m[i]?'#0b7a3e':'#66747f',an);
+    }
+    if(s.c){
+      let A=0,x=0,y=0;s.p.forEach((a,i)=>{const b=s.p[(i+1)%s.p.length];A+=a[0]*b[1]-b[0]*a[1];x+=a[0]/s.p.length;y+=a[1]/s.p.length});
+      label((Math.abs(A)/2).toFixed(2)+' м²',...scr([x,y]),'#17222c');
+    }
+    for(const q of s.p){g.beginPath();g.arc(...scr(q),4,0,7);g.fillStyle='#c5221f';g.fill()}
+  });
+  if(draft&&cur){const a=draft.p[draft.p.length-1];line(scr(a),scr(cur),2,'#c5221f');label(dist(a,cur).toFixed(2),...scr(cur).map(v=>v-18),'#c5221f')}
+}
+function draw(){
+  const r=cv.getBoundingClientRect(),d=devicePixelRatio||1;
+  cv.width=r.width*d;cv.height=r.height*d;g.setTransform(d,0,0,d,0,0);paint(r.width,r.height);
+  if(sel&&sel.w!==undefined&&S[sel.si])$('len').value=dist(...ends(S[sel.si],sel.w)).toFixed(3);
+  try{localStorage.plan2=snap()}catch(e){}
+}
+cv.onpointerdown=e=>{
+  cv.setPointerCapture(e.pointerId);pts.set(e.pointerId,[e.clientX,e.clientY]);
+  if(pts.size===2){const [a,b]=[...pts.values()];pinch=dist(a,b);down=null;return}
+  const p=world(e),h=tool==='select'?hit(p):null;
+  down={p,x:e.clientX,y:e.clientY,view:{...view},h,before:snap(),moved:false};
+  if(tool==='rect')down.p=snapPoint(p);
+};
+cv.onpointermove=e=>{
+  if(pts.has(e.pointerId))pts.set(e.pointerId,[e.clientX,e.clientY]);
+  if(pts.size===2){const [a,b]=[...pts.values()],n=dist(a,b),r=cv.getBoundingClientRect();zoom(n/pinch,(a[0]+b[0])/2-r.left,(a[1]+b[1])/2-r.top);pinch=n;return}
+  const p=world(e);
+  if(draft){cur=snapPoint(p,draft.p[draft.p.length-1]);draw()}
+  if(!down)return;
+  if(Math.hypot(e.clientX-down.x,e.clientY-down.y)>6)down.moved=true;
+  if(!down.moved)return;
+  if(down.h&&down.h.v!==undefined){S[down.h.si].p[down.h.v]=p.map(v=>Math.round(v*20)/20);S[down.h.si].m=[];draw()}
+  else if(tool==='rect'){const [x,y]=snapPoint(p),[a,b]=down.p;draw();g.strokeStyle='#c5221f';g.strokeRect(...scr(down.p),(x-a)*view.k,(y-b)*view.k)}
+  else if(!draft){view.x=down.view.x-(e.clientX-down.x)/view.k;view.y=down.view.y-(e.clientY-down.y)/view.k;draw()}
+};
+cv.onpointerup=cv.onpointercancel=e=>{
+  pts.delete(e.pointerId);const d=down;down=null;if(!d||e.type==='pointercancel')return;
+  const p=world(e);
+  if(d.h&&d.h.v!==undefined&&d.moved){undo.push(d.before);redo=[];return}
+  if(tool==='rect'&&d.moved){const [a,b]=d.p,[x,y]=snapPoint(p);if(a!==x&&b!==y){commit();S.push({p:[[a,b],[x,b],[x,y],[a,y]],c:true,m:[]});sel={si:S.length-1,w:0};setTool('select')}return draw()}
+  if(d.moved&&!draft)return;
+  if(tool==='wall'){
+    if(!draft)draft={p:[snapPoint(p)],c:false,m:[]};
+    else{const q=snapPoint(p,draft.p[draft.p.length-1]);
+      if(draft.p.length>2&&near(q,draft.p[0]))return finish(true);
+      if(near(q,draft.p[draft.p.length-1],8))return finish(false);
+      draft.p.push(q)}
+  }else if(tool==='door'||tool==='win'){
+    const h=hit(p);if(h&&h.w!==undefined){commit();O.push({s:h.si,i:h.w,t:h.t,type:tool,w:tool==='door'?.8:1.2})}
+  }else if(tool==='select')sel=d.h&&d.h.w!==undefined?d.h:null;
+  draw();
+};
+function zoom(f,x,y){const k=Math.max(15,Math.min(400,view.k*f));view.x+=x/view.k-x/k;view.y+=y/view.k-y/k;view.k=k;draw()}
+cv.onwheel=e=>{e.preventDefault();zoom(e.deltaY<0?1.15:.87,e.offsetX,e.offsetY)};
+function fit(){
+  const p=S.flatMap(s=>s.p);if(!p.length)return;
+  const x=p.map(q=>q[0]),y=p.map(q=>q[1]),r=cv.getBoundingClientRect(),w=Math.max(...x)-Math.min(...x),h=Math.max(...y)-Math.min(...y);
+  view.k=Math.min(r.width/(w+1),r.height/(h+1),400);view.x=Math.min(...x)-(r.width/view.k-w)/2;view.y=Math.min(...y)-(r.height/view.k-h)/2;draw();
+}
+function setTool(t){finish(false);tool=t;document.querySelectorAll('[data-t]').forEach(b=>b.classList.toggle('on',b.dataset.t===t))}
+document.querySelectorAll('[data-t]').forEach(b=>b.onclick=()=>setTool(b.dataset.t));
+$('apply').onclick=()=>{const v=num($('len').value);stopLive();if(v>0)onMeasure(v)};
+$('len').onkeydown=e=>{if(e.key==='Enter')$('apply').onclick()};
+// Непрерывный режим: приложение раз за разом просит прибор измерить (параметр 10, remote_measure)
+let live=null,got=0;
+function stopLive(){if(!live)return;clearInterval(live);live=null;$('live').classList.remove('on')}
+function trigger(){
+  const dp=version>=4?[0,...be(seq,4),10,1,0,1,1]:[10,1,1,1];
+  queue=queue.then(()=>send(version>=4?0x27:2,dp)).catch(x=>{stopLive();status('Команда не отправлена: '+x.message)});
+}
+$('live').onclick=()=>{
+  if(live){stopLive();status('Непрерывный режим выключен.');return}
+  if(!ready){status('Сначала подключите дальномер.');return}
+  got=0;let sent=0;$('live').classList.add('on');
+  live=setInterval(()=>{
+    if(!ready){stopLive();return}
+    if(++sent>5&&!got){stopLive();status('Прибор не присылает замеры по команде. Пришлите журнал.');return}
+    trigger();
+  },1500);
+};
+// Профиль разреза: точка прибора в (0,0), x — вперёд, y — вверх
+let profOn=false,angle=null,P=[];
+try{P=JSON.parse(localStorage.profile||'[]')}catch(e){}
+const xyP=q=>{const r=q.a*($('pinv').checked?-1:1)*Math.PI/180;return [q.d*Math.cos(r),q.d*Math.sin(r)]};
+function addPoint(d){
+  if(angle===null){$('pinfo').textContent='Расстояние '+d.toFixed(3)+' м, но угол не пришёл. Включите на приборе режим измерения угла.';return}
+  P.push({d,a:angle});drawProf();
+}
+function drawProf(){
+  try{localStorage.profile=JSON.stringify(P)}catch(e){}
+  const c=$('pcv'),r=c.getBoundingClientRect(),k0=devicePixelRatio||1,x=c.getContext('2d');
+  c.width=r.width*k0;c.height=r.height*k0;x.setTransform(k0,0,0,k0,0,0);
+  const q=P.map(xyP),all=[[0,0],...q],X=all.map(v=>v[0]),Y=all.map(v=>v[1]);
+  const x0=Math.min(...X),x1=Math.max(...X),y0=Math.min(...Y),y1=Math.max(...Y);
+  const k=Math.min((r.width-60)/(x1-x0||1),(r.height-60)/(y1-y0||1),200),s=v=>[30+(v[0]-x0)*k,30+(y1-v[1])*k];
+  x.strokeStyle='#17222c';x.lineWidth=2;x.beginPath();
+  [...q].sort((a,b)=>Math.atan2(a[1],a[0])-Math.atan2(b[1],b[0])).forEach((v,i)=>i?x.lineTo(...s(v)):x.moveTo(...s(v)));x.stroke();
+  x.fillStyle='#c5221f';for(const v of q){x.beginPath();x.arc(...s(v),3,0,7);x.fill()}
+  x.fillStyle='#0b7a3e';x.beginPath();x.arc(...s([0,0]),6,0,7);x.fill();
+  $('pinfo').textContent='Угол: '+(angle===null?'нет данных':angle.toFixed(1)+'°')+'. Точек: '+P.length+(P.length>1?'. Высота '+(y1-y0).toFixed(2)+' м, глубина '+(x1-x0).toFixed(2)+' м (с учётом точки прибора).':'');
+}
+function stopProf(){stopLive();$('pgo').textContent='Начать запись'}
+$('profile').onclick=()=>{finish(false);stopLive();profOn=true;$('prof').hidden=false;$('prof').style.display='flex';drawProf()};
+$('pclose').onclick=()=>{stopProf();profOn=false;$('prof').hidden=true;$('prof').style.display='none';draw()};
+$('pgo').onclick=()=>{
+  if(live){stopProf();return}
+  if(!ready){$('pinfo').textContent='Сначала подключите дальномер: кнопка «К плану», затем «Подключить».';return}
+  $('live').onclick();$('pgo').textContent='Остановить запись';
+};
+$('pundo').onclick=()=>{P.pop();drawProf()};
+$('pclear').onclick=()=>{P=[];drawProf()};
+$('pinv').onchange=drawProf;
+$('pdxf').onclick=()=>{
+  if(!P.length)return;
+  const q=P.map(xyP).sort((a,b)=>Math.atan2(a[1],a[0])-Math.atan2(b[1],b[0])),mm=v=>+(v*1000).toFixed(1),e=[];
+  q.forEach((v,i)=>{e.push(0,'POINT',8,'POINTS',10,mm(v[0]),20,mm(v[1]));if(i)e.push(0,'LINE',8,'PROFILE',10,mm(q[i-1][0]),20,mm(q[i-1][1]),11,mm(v[0]),21,mm(v[1]))});
+  const t=[0,'SECTION',2,'HEADER',9,'$ACADVER',1,'AC1009',9,'$INSUNITS',70,4,0,'ENDSEC',0,'SECTION',2,'ENTITIES',...e,0,'ENDSEC',0,'EOF'].join('\r\n')+'\r\n';
+  const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([t],{type:'application/dxf'}));a.download='profile.dxf';a.click();
+};
+$('shot').onclick=$('pshot').onclick=()=>{
+  const say=t=>{status(t);$('pinfo').textContent=t};
+  if(!ready){say('Сначала подключите дальномер.');return}
+  stopProf();say('Команда на замер отправлена…');trigger();
+};
+// Горизонтальный скан: расстояние от прибора и направление (градусы против часовой)
+let scanOn=false,heading=null,Q=[];
+addEventListener('deviceorientation',e=>{if(e.alpha!==null)heading=e.alpha});
+const sinfo=t=>{$('sinfo').textContent=t};
+function scanPoint(d){
+  let a;
+  if($('ssrc').value==='step')a=Q.length*(num($('sstep').value)||15);
+  else if(heading===null){stopLive();sinfo('Телефон не передаёт поворот. Откройте приложение на телефоне или выберите «шаг вручную».');return}
+  else a=heading;
+  Q.push({d,a});drawScan();
+}
+const scanXY=()=>Q.map(q=>[q.d*Math.cos(q.a*Math.PI/180),-q.d*Math.sin(q.a*Math.PI/180)]);
+function drawScan(){
+  const c=$('scv'),r=c.getBoundingClientRect(),k0=devicePixelRatio||1,x=c.getContext('2d');
+  c.width=r.width*k0;c.height=r.height*k0;x.setTransform(k0,0,0,k0,0,0);
+  const q=scanXY(),H=num($('sh').value)||0,R=Math.max(1,...Q.map(v=>v.d));
+  const k=Math.min(r.width,r.height)/(2.4*R+H);
+  // наклонная проекция: пол сжат по вертикали, стены подняты на заданную высоту
+  const s=(v,z=0)=>[r.width/2+v[0]*k,r.height/2+(v[1]*.6-z+H/2)*k];
+  const path=z=>{x.beginPath();q.forEach((v,i)=>i?x.lineTo(...s(v,z)):x.moveTo(...s(v,z)));x.stroke()};
+  x.lineWidth=2;x.strokeStyle='#17222c';path(0);x.strokeStyle='#2878b5';path(H);
+  x.lineWidth=1;x.strokeStyle='#c5d1da';for(const v of q){x.beginPath();x.moveTo(...s(v));x.lineTo(...s(v,H));x.stroke()}
+  x.fillStyle='#0b7a3e';x.beginPath();x.arc(...s([0,0]),6,0,7);x.fill();
+  sinfo('Точек: '+Q.length+(Q.length?'. Последняя: '+Q[Q.length-1].d.toFixed(2)+' м.':''));
+}
+// Убирает точки, отклоняющиеся от прямой стены меньше чем на 5 см
+function simplify(p){
+  if(p.length<3)return p;
+  const a=p[0],b=p[p.length-1],l=dist(a,b)||1;let max=0,at=0;
+  for(let i=1;i<p.length-1;i++){const d=Math.abs((b[0]-a[0])*(a[1]-p[i][1])-(a[0]-p[i][0])*(b[1]-a[1]))/l;if(d>max)max=d,at=i}
+  return max>.05?[...simplify(p.slice(0,at+1)).slice(0,-1),...simplify(p.slice(at))]:[a,b];
+}
+const showScan=v=>{stopLive();scanOn=v;$('sc').hidden=!v;$('sc').style.display=v?'flex':'none';v?drawScan():draw()};
+$('scan').onclick=()=>{finish(false);showScan(true);if(window.DeviceOrientationEvent&&DeviceOrientationEvent.requestPermission)DeviceOrientationEvent.requestPermission()};
+$('sclose').onclick=()=>showScan(false);
+$('sgo').onclick=()=>{if(!ready){sinfo('Сначала подключите дальномер.');return}$('live').onclick();sinfo(live?'Сканирую. Поворачивайте медленно.':'Скан остановлен.')};
+$('sone').onclick=()=>{if(!ready){sinfo('Сначала подключите дальномер.');return}stopLive();trigger()};
+$('sundo').onclick=()=>{Q.pop();drawScan()};
+$('sclear').onclick=()=>{Q=[];drawScan()};
+$('sh').oninput=drawScan;
+$('splan').onclick=()=>{
+  if(Q.length<3){sinfo('Нужно хотя бы три точки.');return}
+  const p=scanXY(),half=p.length>>1;
+  commit();S.push({p:[...simplify(p.slice(0,half+1)).slice(0,-1),...simplify(p.slice(half))],c:true,m:[]});showScan(false);fit();
+};
+$('done').onclick=()=>finish(false);
+$('undo').onclick=()=>{if(draft){draft.p.length>1?draft.p.pop():draft=null;draw()}else if(undo.length){redo.push(snap());load(undo.pop())}};
+$('redo').onclick=()=>{if(redo.length){undo.push(snap());load(redo.pop())}};
+$('del').onclick=()=>{
+  if(!sel)return;commit();
+  const last=O.map((o,n)=>o.s===sel.si&&o.i===sel.w?n:-1).filter(n=>n>=0).pop();
+  if(last!==undefined)O.splice(last,1);
+  else{S.splice(sel.si,1);O=O.filter(o=>o.s!==sel.si);O.forEach(o=>{if(o.s>sel.si)o.s--});sel=null}
+  draw();
+};
+$('fit').onclick=fit;
+// Единицы SVG: сантиметры; размер листа задан для масштаба 1:50
+function svgText(){
+  const all=S.flatMap(s=>s.p),c=v=>+(v*100).toFixed(1),xy=q=>c(q[0])+','+c(q[1]);
+  const xs=all.map(q=>q[0]),ys=all.map(q=>q[1]);
+  const x=c(Math.min(...xs))-60,y=c(Math.min(...ys))-60,w=c(Math.max(...xs))-x+60,hh=c(Math.max(...ys))-y+60;
+  const line=(a,b,wd,col)=>`<line x1="${c(a[0])}" y1="${c(a[1])}" x2="${c(b[0])}" y2="${c(b[1])}" stroke="${col}" stroke-width="${wd}" stroke-linecap="${wd===10?'square':'butt'}"/>`;
+  const text=(t,px,py,deg=0)=>`<text x="${px}" y="${py}" transform="rotate(${deg} ${px} ${py})">${t}</text>`;
+  let walls='',holes='',labels='';
+  for(const s of S){
+    for(let i=0;i<count(s);i++){
+      const [a,b]=ends(s,i),l=dist(a,b);walls+=line(a,b,10,'#000');
+      let an=Math.atan2(b[1]-a[1],b[0]-a[0]);if(an>Math.PI/2+1e-6)an-=Math.PI;if(an<-Math.PI/2+1e-6)an+=Math.PI;
+      labels+=text(l.toFixed(2),+(c((a[0]+b[0])/2)+Math.sin(an)*18).toFixed(1),+(c((a[1]+b[1])/2)-Math.cos(an)*18).toFixed(1),+(an*180/Math.PI).toFixed(1));
+    }
+    if(s.c){
+      let A=0,mx=0,my=0;s.p.forEach((a,i)=>{const b=s.p[(i+1)%s.p.length];A+=a[0]*b[1]-b[0]*a[1];mx+=a[0]/s.p.length;my+=a[1]/s.p.length});
+      labels+=text((Math.abs(A)/2).toFixed(2)+' м²',c(mx),c(my));
+    }
+  }
+  for(const o of O){
+    const s=S[o.s];if(!s||o.i>=count(s))continue;
+    const [a,b]=ends(s,o.i),l=dist(a,b),u=[(b[0]-a[0])/l,(b[1]-a[1])/l],wd=Math.min(o.w,l),m=Math.max(wd/2,Math.min(l-wd/2,o.t*l));
+    const at=d=>[a[0]+u[0]*d,a[1]+u[1]*d],p1=at(m-wd/2),p2=at(m+wd/2);
+    holes+=line(p1,p2,12,'#fff');
+    if(o.type==='win')holes+=line(p1,p2,8,'#000')+line(p1,p2,5,'#fff')+line(p1,p2,1,'#000');
+    else{
+      const leaf=[p1[0]-u[1]*wd,p1[1]+u[0]*wd];
+      holes+=`<path d="M${xy(p1)} L${xy(leaf)} A${c(wd)},${c(wd)} 0 0 0 ${xy(p2)}" fill="none" stroke="#000" stroke-width="2"/>`;
+    }
+  }
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="${(w/5).toFixed(1)}mm" height="${(hh/5).toFixed(1)}mm" viewBox="${x} ${y} ${w} ${hh}">
+<g id="walls">${walls}</g>
+<g id="openings">${holes}</g>
+<g id="dimensions" font-family="sans-serif" font-size="16" text-anchor="middle" dominant-baseline="middle">${labels}</g>
+</svg>`;
+}
+// DXF R12, масштаб 1:1, единицы чертежа — миллиметры. Ось Y в CAD направлена вверх
+function dxfText(){
+  const e=[],add=(...a)=>e.push(...a),X=v=>+(v*1000).toFixed(1),Y=v=>+(-v*1000).toFixed(1);
+  const line=(a,b,layer)=>add(0,'LINE',8,layer,10,X(a[0]),20,Y(a[1]),11,X(b[0]),21,Y(b[1]));
+  const text=(t,x,y,rot=0)=>add(0,'TEXT',8,'TEXT',10,x,20,y,40,100,1,t,50,rot,72,1,11,x,21,y,73,2);
+  S.forEach((s,si)=>{
+    for(let i=0;i<count(s);i++){
+      const [a,b]=ends(s,i),l=dist(a,b);if(!l)continue;
+      const u=[(b[0]-a[0])/l,(b[1]-a[1])/l],at=d=>[a[0]+u[0]*d,a[1]+u[1]*d];
+      const gaps=O.filter(o=>o.s===si&&o.i===i).map(o=>{const w=Math.min(o.w,l),m=Math.max(w/2,Math.min(l-w/2,o.t*l));return {type:o.type,w,from:m-w/2,to:m+w/2}}).sort((p,q)=>p.from-q.from);
+      let pos=0;
+      for(const o of gaps){
+        if(o.from>pos)line(at(pos),at(o.from),'WALLS');
+        pos=Math.max(pos,o.to);
+        const p1=at(o.from),p2=at(o.to);
+        if(o.type==='win'){
+          for(const k of [-.05,0,.05])line([p1[0]-u[1]*k,p1[1]+u[0]*k],[p2[0]-u[1]*k,p2[1]+u[0]*k],'WINDOWS');
+        }else{
+          const an=(Math.atan2(-u[1],u[0])*180/Math.PI+360)%360;
+          line(p1,[p1[0]-u[1]*o.w,p1[1]+u[0]*o.w],'DOORS');
+          add(0,'ARC',8,'DOORS',10,X(p1[0]),20,Y(p1[1]),40,X(o.w),50,(an+270)%360,51,an);
+        }
+      }
+      if(pos<l)line(at(pos),b,'WALLS');
+      let an=Math.atan2(a[1]-b[1],b[0]-a[0]);if(an>Math.PI/2+1e-6)an-=Math.PI;if(an<-Math.PI/2+1e-6)an+=Math.PI;
+      text(String(Math.round(l*1000)),+(X((a[0]+b[0])/2)-Math.sin(an)*150).toFixed(1),+(Y((a[1]+b[1])/2)+Math.cos(an)*150).toFixed(1),+(an*180/Math.PI).toFixed(1));
+    }
+    if(s.c){
+      let A=0,x=0,y=0;s.p.forEach((a,i)=>{const b=s.p[(i+1)%s.p.length];A+=a[0]*b[1]-b[0]*a[1];x+=a[0]/s.p.length;y+=a[1]/s.p.length});
+      text((Math.abs(A)/2).toFixed(2)+' m2',X(x),Y(y));
+    }
+  });
+  return [0,'SECTION',2,'HEADER',9,'$ACADVER',1,'AC1009',9,'$INSUNITS',70,4,0,'ENDSEC',0,'SECTION',2,'ENTITIES',...e,0,'ENDSEC',0,'EOF'].join('\r\n')+'\r\n';
+}
+$('dxf').onclick=()=>{
+  finish(false);if(!S.length){status('Сначала нарисуйте план.');return}
+  const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([dxfText()],{type:'application/dxf'}));a.download='plan.dxf';a.click();
+};
+$('svg').onclick=()=>{
+  finish(false);if(!S.length){status('Сначала нарисуйте план.');return}
+  const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([svgText()],{type:'image/svg+xml'}));a.download='plan.svg';a.click();
+};
+onkeydown=e=>{
+  if(e.target.tagName==='INPUT')return;
+  if((e.ctrlKey||e.metaKey)&&e.code==='KeyZ'){e.preventDefault();$(e.shiftKey?'redo':'undo').click()}
+  else if(e.key==='Escape')finish(false);
+  else if(e.key==='Delete'||e.key==='Backspace')$('del').click();
+};
+onresize=draw;
+// MD5
+function md5(b){
+  const s=[7,12,17,22,5,9,14,20,4,11,16,23,6,10,15,21],n=((b.length+8>>6)+1)*64,m=new Uint8Array(n),v=new DataView(m.buffer);
+  m.set(b);m[b.length]=128;v.setUint32(n-8,b.length*8,true);
+  let h=[0x67452301,0xefcdab89,0x98badcfe,0x10325476];
+  for(let o=0;o<n;o+=64){
+    let [a,x,c,d]=h;
+    for(let i=0;i<64;i++){
+      const r=i>>4,f=r==0?(x&c)|(~x&d):r==1?(d&x)|(~d&c):r==2?x^c^d:c^(x|~d);
+      const g=r==0?i:r==1?(5*i+1)%16:r==2?(3*i+5)%16:(7*i)%16;
+      const t=a+f+Math.floor(Math.abs(Math.sin(i+1))*2**32)+v.getUint32(o+g*4,true)|0,k=s[r*4+i%4];
+      a=d;d=c;c=x;x=x+(t<<k|t>>>32-k)|0;
+    }
+    h=[h[0]+a|0,h[1]+x|0,h[2]+c|0,h[3]+d|0];
+  }
+  const out=new DataView(new ArrayBuffer(16));h.forEach((w,i)=>out.setInt32(i*4,w,true));
+  return new Uint8Array(out.buffer);
+}
+// AES-128-CBC без дополнения поверх WebCrypto
+const join=(...a)=>Uint8Array.from(a.flatMap(x=>[...x]));
+const aesKey=k=>crypto.subtle.importKey('raw',k,'AES-CBC',false,['encrypt','decrypt']);
+async function enc(k,iv,d){return new Uint8Array(await crypto.subtle.encrypt({name:'AES-CBC',iv},await aesKey(k),d)).slice(0,d.length)}
+async function dec(k,iv,d){
+  const key=await aesKey(k);
+  const tail=new Uint8Array(await crypto.subtle.encrypt({name:'AES-CBC',iv:d.slice(-16)},key,new Uint8Array(0)));
+  return new Uint8Array(await crypto.subtle.decrypt({name:'AES-CBC',iv},key,join(d,tail)));
+}
+function crc16(d){let c=0xffff;for(const b of d){c^=b;for(let i=0;i<8;i++)c=c&1?(c>>>1)^0xa001:c>>>1}return c}
+const be=(v,n)=>Array.from({length:n},(_,i)=>(v>>>8*(n-1-i))&255);
+
+// Протокол Tuya BLE
+let dev,tx,seq,loginKey,sessionKey,version,buf=[],need=0,next=0,queue=Promise.resolve();
+const status=t=>{$('st').textContent=t};
+const log=t=>{$('log').textContent=t+'\n'+$('log').textContent.slice(0,2000)};
+
+async function send(code,data=[],replyTo=0){
+  const raw=[...be(seq++,4),...be(replyTo,4),...be(code,2),...be(data.length,2),...data];
+  raw.push(...be(crc16(raw),2));
+  while(raw.length%16)raw.push(0);
+  const login=code===0, iv=crypto.getRandomValues(new Uint8Array(16));
+  const body=join([login?4:5],iv,await enc(login?loginKey:sessionKey,iv,new Uint8Array(raw)));
+  for(let pos=0,n=0;pos<body.length;n++){
+    const head=n?[n]:[0,body.length,version<<4];
+    const part=body.slice(pos,pos+20-head.length);pos+=part.length;
+    await tx.writeValueWithoutResponse(join(head,part));
+  }
+}
+function varint(d,p){let v=0,s=0,b;do{b=d[p++];v|=(b&127)<<s;s+=7}while(b&128);return [v,p]}
+let answered=false,ready=false;
+async function receive(d){
+  answered=true;log('← '+[...d].map(b=>b.toString(16).padStart(2,'0')).join(' '));
+  let [n,p]=varint(d,0);
+  if(n===0){buf=[];next=0;[need,p]=varint(d,p);p++}
+  if(n!==next){next=0;return}
+  next++;buf.push(...d.slice(p));
+  if(buf.length<need)return;
+  const msg=new Uint8Array(buf);buf=[];next=0;
+  const flag=msg[0];
+  if(flag!==4&&flag!==5){status('Прибор использует другой тип защиты (флаг '+flag+'). Нужен sec_key, эта версия его не поддерживает.');return}
+  const r=await dec(flag===4?loginKey:sessionKey,msg.slice(1,17),msg.slice(17));
+  const v=new DataView(r.buffer),sn=v.getUint32(0),code=v.getUint16(8),data=r.slice(12,12+v.getUint16(10));
+  log('код '+code.toString(16)+': '+[...data].map(b=>b.toString(16).padStart(2,'0')).join(' '));
+  if(code===0){
+    version=data[2];
+    sessionKey=md5(join(secret,data.slice(6,12)));
+    await send(1,pairData);
+  }else if(code===1){
+    if(data[0]===0||data[0]===2){ready=true;status('Вход выполнен. Сделайте замер кнопкой на приборе.');await send(3)}
+    else status('Прибор отклонил вход. Проверьте uuid и Device ID.');
+  }else if(code>=0x8000){
+    measurement(data);
+    if(code===0x8001)await send(code,[],sn);
+  }
+}
+// Параметр 9 (dis_current): расстояние в миллиметрах
+function measurement(d){
+  // Параметр 14 (measure_data): луч мм, угол 0,1°, высота мм, горизонталь мм
+  for(let i=0;i+19<=d.length;i++){
+    if(d[i]!==14||d[i+1]!==0)continue;
+    const o=d[i+2]===16?i+3:(d[i+2]===0&&d[i+3]===16?i+4:0);
+    if(!o||o+16>d.length)continue;
+    const v=new DataView(d.buffer,d.byteOffset+o,16),[r,a,up,flat]=[0,4,8,12].map(n=>v.getInt32(n));
+    if(r<50||r>50000||Math.abs(r-Math.hypot(up,flat))>5)continue;
+    angle=a/10;
+    // в профиль идёт луч с углом, в план — расстояние по горизонтали
+    if(profOn)addPoint(r/1000);else onMeasure(flat/1000);
+    return;
+  }
+  // Параметр 4 (gyro_angle): угол в десятых долях градуса
+  for(let i=0;i+7<=d.length;i++){
+    if(d[i]!==4||d[i+1]!==2)continue;
+    const o=d[i+2]===4?i+3:(d[i+2]===0&&d[i+3]===4?i+4:0);
+    if(!o||o+4>d.length)continue;
+    const a=new DataView(d.buffer,d.byteOffset+o,4).getInt32(0)/10;
+    if(Math.abs(a)<=360){angle=a;if(profOn)drawProf()}
+  }
+  for(let i=0;i+7<=d.length;i++){
+    if(d[i]!==9||d[i+1]!==2)continue;
+    const o=d[i+2]===4?i+3:(d[i+2]===0&&d[i+3]===4?i+4:0);
+    if(!o||o+4>d.length)continue;
+    const m=new DataView(d.buffer,d.byteOffset+o,4).getInt32(0)/1000;
+    if(m>=.05&&m<=50){onMeasure(m)}
+  }
+}
+let secret,pairData;
+$('ble').onclick=async()=>{
+  if(!navigator.bluetooth){status('Нужен Chrome или Edge (на iPhone Web Bluetooth не работает).');return}
+  const uuid=$('uuid').value.trim(),id=$('devid').value.trim(),key=$('key').value.trim();
+  if(!uuid||!id||key.length<6){status('Заполните uuid, Device ID и local_key.');return}
+  try{localStorage.tuya=JSON.stringify({uuid,id,key})}catch(e){}
+  const bytes=t=>new TextEncoder().encode(t);
+  secret=bytes(key.slice(0,6));loginKey=md5(secret);
+  pairData=new Uint8Array(44);pairData.set(join(bytes(uuid),secret,bytes(id)).slice(0,44));
+  seq=1;version=3;next=0;buf=[];
+  try{
+    status('Выберите прибор (TY) в списке.');
+    dev=await navigator.bluetooth.requestDevice({filters:[{services:[0xfd50]},{namePrefix:'TY'}],optionalServices:[0xfd50]});
+    dev.ongattserverdisconnected=()=>{if(ready){ready=false;status('Прибор отключился. Подключитесь снова.')}else log('Прибор разорвал связь до входа')};
+    ready=false;answered=false;
+    // [версия в заголовке, размер приёма в первом пакете]
+    for(const [ver,cap] of [[4,20],[2,243],[2,20]]){
+      seq=1;version=ver;next=0;buf=[];
+      status('Вхожу в прибор, вариант '+ver+'/'+cap+'…');
+      try{
+        const service=await (await dev.gatt.connect()).getPrimaryService(0xfd50);
+        const rx=await service.getCharacteristic('00000002-0000-1001-8001-00805f9b07d0');
+        tx=await service.getCharacteristic('00000001-0000-1001-8001-00805f9b07d0');
+        rx.oncharacteristicvaluechanged=e=>{
+          const d=new Uint8Array(e.target.value.buffer.slice(0));
+          queue=queue.then(()=>receive(d)).catch(x=>log('Ошибка: '+x.message));
+        };
+        await rx.startNotifications();
+        await send(0,[0,cap]);
+        log('→ запрос отправлен ('+ver+'/'+cap+')');
+        for(let i=0;i<60&&!ready&&dev.gatt.connected;i++)await new Promise(r=>setTimeout(r,100));
+      }catch(e){log('Ошибка '+ver+'/'+cap+': '+e.message)}
+      if(ready)return;
+      dev.gatt.disconnect();
+      await new Promise(r=>setTimeout(r,1500));
+    }
+    status(answered?'Прибор отвечает, но вход не прошёл. Пришлите журнал.':'Прибор не ответил. Проверьте local_key и пришлите журнал.');
+  }catch(e){status('Не удалось подключиться: '+e.message)}
+};
+try{const t=JSON.parse(localStorage.tuya||'{}');$('uuid').value=t.uuid||'';$('devid').value=t.id||'';$('key').value=t.key||''}catch(e){}
+setTool(S.length?'select':'wall');draw();fit();
+</script></body></html>
