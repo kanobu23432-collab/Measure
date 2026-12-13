@@ -23,7 +23,7 @@ pre{font-size:11px;max-height:80px;overflow:auto;white-space:pre-wrap;word-break
 <div id="sc" hidden style="position:fixed;inset:0;background:#fff;z-index:5;flex-direction:column">
 <div style="display:flex;flex-wrap:wrap;gap:6px;padding:8px;background:#e9eef2;align-items:center">
 <button id="sgo">▶ Старт</button><button id="sstop">■ Стоп</button><button id="sone">Точка</button><button id="sundo">Убрать точку</button><button id="sclear">Очистить</button><button id="sclose">Закрыть</button>
-<button id="szero">Обнулить уровень</button><button id="eply">PLY</button><button id="exyz">XYZ</button><button id="edxf">DXF</button>
+<button id="smark">Метка начала</button><label><input type="checkbox" id="comp" checked> Поправка по компасу</label><button id="szero">Обнулить уровень</button><button id="eply">PLY</button><button id="exyz">XYZ</button><button id="edxf">DXF</button>
 <label><input type="checkbox" id="steady" checked> Только без тряски</label>
 <label><input type="checkbox" id="sinv"> Перевернуть угол прибора</label>
 <label>Смещение, см <input id="off" inputmode="decimal" value="0" style="width:60px"></label>
@@ -262,7 +262,28 @@ $('shot').onclick=$('pshot').onclick=()=>{
 let scanOn=false,rec=false,one=false,timer=null,yaw=null,grav=null,shake=0,start=null,C=[],cam={a:.6,t:.5,z:1},zero=0;
 try{C=JSON.parse(localStorage.cloud||'[]');zero=+localStorage.zero||0}catch(e){}
 const sinfo=t=>{$('sinfo').textContent=t},RAD=Math.PI/180;
-addEventListener('deviceorientation',e=>{if(e.alpha!==null)yaw=e.alpha});
+// Гироскоп точен на коротком отрезке, компас не накапливает ошибку: берём из компаса только медленную поправку
+let rel=null,base=null,off=0,last=0,mark=null,bad=false;
+const wrap=a=>((a%360)+540)%360-180;
+addEventListener('deviceorientation',e=>{if(e.alpha===null)return;rel=e.alpha;yaw=(rel+($('comp').checked?off:0)+360)%360});
+addEventListener('deviceorientationabsolute',e=>{
+  const t=tilt();if(e.alpha===null||rel===null||!$('comp').checked||(t!==null&&Math.abs(t)>45))return;
+  const diff=wrap(e.alpha-rel),now=Date.now(),dt=Math.min(1,(now-last)/1000);last=now;
+  if(base===null){base=diff;return}
+  const err=wrap(diff-base-off);
+  bad=Math.abs(err)>15; // резкий скачок — это помеха от металла, а не уход гироскопа
+  if(!bad)off+=err*dt/20;
+});
+// Замыкание круга: ошибка между двумя наведениями на одну метку распределяется по времени между точками
+function closeLoop(){
+  const err=wrap(yaw-mark.yaw),T=Date.now()-mark.t;
+  C=C.map(p=>{
+    if(!p[3]||p[3]<mark.t)return p;
+    const a=-err*Math.min(1,(p[3]-mark.t)/T)*RAD,c=Math.cos(a),s=Math.sin(a);
+    return [+(p[0]*c-p[1]*s).toFixed(3),+(p[0]*s+p[1]*c).toFixed(3),p[2],p[3]];
+  });
+  return err;
+}
 addEventListener('devicemotion',e=>{
   const a=e.accelerationIncludingGravity;if(!a||a.y===null)return;
   const n=Math.hypot(a.x,a.y,a.z),v=[a.x,a.y,a.z];
@@ -283,7 +304,7 @@ function scanPoint(d,devTilt){
   const moved=start&&start.yaw!==null&&(turn(yaw,start.yaw)>3||Math.abs(tilt()-start.tilt)>3);
   if($('steady').checked&&(moved||shake>.6)){sinfo('Точка пропущена: держите неподвижнее.');again();return}
   const el=(devTilt===undefined?t-zero:devTilt*($('sinv').checked?-1:1))*RAD,az=yaw*RAD,r=d+(num($('off').value)||0)/100;
-  C.push([-r*Math.cos(el)*Math.sin(az),r*Math.cos(el)*Math.cos(az),r*Math.sin(el)].map(v=>+v.toFixed(3)));
+  C.push([-r*Math.cos(el)*Math.sin(az),r*Math.cos(el)*Math.cos(az),r*Math.sin(el)].map(v=>+v.toFixed(3)).concat(Date.now()));
   one=false;drawScan();again();
 }
 function stopScan(){
@@ -297,10 +318,9 @@ function drawScan(){
   const R=Math.max(1,...C.map(p=>Math.hypot(...p))),k=Math.min(r.width,r.height)/(2.2*R)*cam.z;
   const ca=Math.cos(cam.a),sa=Math.sin(cam.a),ct=Math.cos(cam.t),st=Math.sin(cam.t);
   const s=([px,py,pz])=>{const u=px*ca-py*sa,v=px*sa+py*ca;return [r.width/2+u*k,r.height/2-(pz*ct+v*st)*k]};
-  [['#c5221f',[1,0,0]],['#0b7a3e',[0,1,0]],['#2878b5',[0,0,1]]].forEach(([col,p])=>{x.strokeStyle=col;x.beginPath();x.moveTo(...s([0,0,0]));x.lineTo(...s(p));x.stroke()});
   const z=C.map(p=>p[2]),lo=Math.min(...z),span=Math.max(...z)-lo||1;
   for(const p of C){const [u,v]=s(p);x.fillStyle=`hsl(${240-240*(p[2]-lo)/span},80%,45%)`;x.fillRect(u-2.5,v-2.5,5,5)}
-  $('snum').textContent='Точек: '+C.length+'. Наклон: '+(tilt()===null?'нет':(tilt()-zero).toFixed(1)+'°');
+  $('snum').textContent='Облако 3D. '+($('comp').checked?'Компас: '+(base===null?'нет сигнала':bad?'помехи':off.toFixed(1)+'°')+'. ':'')+'Точек: '+C.length+'. Наклон: '+(tilt()===null?'нет':(tilt()-zero).toFixed(1)+'°');
 }
 let drag=null;
 $('scv').onpointerdown=e=>{drag=[e.clientX,e.clientY];$('scv').setPointerCapture(e.pointerId)};
@@ -315,10 +335,19 @@ $('sgo').onclick=()=>{if(!need3()||rec)return;rec=true;$('sgo').textContent='●
 $('sstop').onclick=()=>{stopScan();sinfo('Остановлено.')};
 $('sone').onclick=()=>{if(!need3())return;stopScan();one=true;start={yaw,tilt:tilt()};trigger()};
 $('szero').onclick=()=>{const t=tilt();if(t===null){sinfo('Акселерометр не отвечает.');return}zero=t;try{localStorage.zero=zero}catch(e){}sinfo('Уровень обнулён.')};
+$('smark').onclick=()=>{
+  if(yaw===null){sinfo('Гироскоп не отвечает.');return}
+  if(!mark){mark={yaw,t:Date.now()};$('smark').textContent='Замкнуть круг';sinfo('Запомните, куда смотрит луч. Сделайте круг и наведитесь в то же место.');return}
+  const err=wrap(yaw-mark.yaw);
+  if(Math.abs(err)>20){mark=null;sinfo('Расхождение '+err.toFixed(0)+'° — слишком большое, поправка не применена. Поставьте метку заново.')}
+  else{stopScan();closeLoop();mark=null;drawScan();sinfo('Круг замкнут, исправлено '+err.toFixed(1)+'°.')}
+  $('smark').textContent='Метка начала';
+};
+$('comp').onchange=()=>{base=null;off=0};
 $('sundo').onclick=()=>{C.pop();drawScan()};
 $('sclear').onclick=()=>{C=[];drawScan()};
 function file(name,text){const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([text],{type:'application/octet-stream'}));a.download=name;a.click()}
-const rows=()=>C.map(p=>p.join(' ')).join('\n')+'\n';
+const rows=()=>C.map(p=>p.slice(0,3).join(' ')).join('\n')+'\n';
 $('eply').onclick=()=>file('scan.ply',`ply\nformat ascii 1.0\nelement vertex ${C.length}\nproperty float x\nproperty float y\nproperty float z\nend_header\n`+rows());
 $('exyz').onclick=()=>file('scan.xyz',rows());
 $('edxf').onclick=()=>file('scan.dxf',[0,'SECTION',2,'HEADER',9,'$ACADVER',1,'AC1009',9,'$INSUNITS',70,4,0,'ENDSEC',0,'SECTION',2,'ENTITIES',...C.flatMap(p=>[0,'POINT',8,'SCAN',10,p[0]*1000,20,p[1]*1000,30,p[2]*1000]),0,'ENDSEC',0,'EOF'].join('\r\n')+'\r\n');
