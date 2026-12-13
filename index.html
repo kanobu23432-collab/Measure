@@ -22,12 +22,14 @@ pre{font-size:11px;max-height:80px;overflow:auto;white-space:pre-wrap;word-break
 <canvas id="cv"></canvas>
 <div id="sc" hidden style="position:fixed;inset:0;background:#fff;z-index:5;flex-direction:column">
 <div style="display:flex;flex-wrap:wrap;gap:6px;padding:8px;background:#e9eef2;align-items:center">
-<button id="sgo">Старт / стоп</button><button id="sone">Точка</button><button id="sundo">Убрать точку</button><button id="sclear">Очистить</button><button id="splan">В план</button><button id="sclose">Закрыть</button>
-<label>Угол: <select id="ssrc"><option value="phone">датчик телефона</option><option value="step">шаг вручную</option></select></label>
-<label>Шаг° <input id="sstep" type="number" value="15" style="width:70px"></label>
-<label>Высота, м <input id="sh" inputmode="decimal" value="2.7" style="width:70px"></label>
-<span id="sinfo" style="flex-basis:100%"></span></div>
-<canvas id="scv" style="flex:1;min-height:0;width:100%"></canvas></div>
+<button id="sgo">▶ Старт</button><button id="sstop">■ Стоп</button><button id="sone">Точка</button><button id="sundo">Убрать точку</button><button id="sclear">Очистить</button><button id="sclose">Закрыть</button>
+<button id="szero">Обнулить уровень</button><button id="eply">PLY</button><button id="exyz">XYZ</button><button id="edxf">DXF</button>
+<label><input type="checkbox" id="steady" checked> Только без тряски</label>
+<label><input type="checkbox" id="sinv"> Перевернуть угол прибора</label>
+<label>Смещение, см <input id="off" inputmode="decimal" value="0" style="width:60px"></label>
+<label>Масштаб <input id="zoom" type="range" min="0.3" max="5" step="0.1" value="1"></label>
+<span id="snum" style="flex-basis:100%"></span><span id="sinfo" style="flex-basis:100%"></span></div>
+<canvas id="scv" style="flex:1;min-height:0;width:100%;touch-action:none"></canvas></div>
 <div id="prof" hidden style="position:fixed;inset:0;background:#fff;z-index:5;flex-direction:column">
 <div style="display:flex;flex-wrap:wrap;gap:6px;padding:8px;background:#e9eef2;align-items:center">
 <button id="pshot" hidden>Замерить</button><button id="pgo" hidden>Начать запись</button><button id="pundo">Убрать точку</button><button id="pclear">Очистить</button><button id="pdxf">DXF (1:1)</button><button id="pclose">К плану</button>
@@ -83,7 +85,7 @@ function setLength(si,i,len){
 }
 function onMeasure(m){
   $('len').value=m.toFixed(3);
-  if(scanOn){got++;scanPoint(m);return}
+  if(scanOn){scanPoint(m);return}
   if(profOn){$('pinfo').textContent='Это замер без угла. Включите режим «по Пифагору» и замерьте кнопкой на приборе.';return}
   if(live){got++;status('Сейчас: '+m.toFixed(3)+' м. Нажмите «Задать длину», чтобы записать.');return}
   if(draft){
@@ -256,51 +258,70 @@ $('shot').onclick=$('pshot').onclick=()=>{
   if(!ready){say('Сначала подключите дальномер.');return}
   stopProf();say('Команда на замер отправлена…');trigger();
 };
-// Горизонтальный скан: расстояние от прибора и направление (градусы против часовой)
-let scanOn=false,heading=null,Q=[];
-addEventListener('deviceorientation',e=>{if(e.alpha!==null)heading=e.alpha});
-const sinfo=t=>{$('sinfo').textContent=t};
-function scanPoint(d){
-  let a;
-  if($('ssrc').value==='step')a=Q.length*(num($('sstep').value)||15);
-  else if(heading===null){stopLive();sinfo('Телефон не передаёт поворот. Откройте приложение на телефоне или выберите «шаг вручную».');return}
-  else a=heading;
-  Q.push({d,a});drawScan();
+// 3D-скан. Поворот берётся из гироскопа телефона, наклон — из акселерометра, луч идёт вдоль длинной стороны телефона
+let scanOn=false,rec=false,one=false,timer=null,yaw=null,grav=null,shake=0,start=null,C=[],cam={a:.6,t:.5,z:1},zero=0;
+try{C=JSON.parse(localStorage.cloud||'[]');zero=+localStorage.zero||0}catch(e){}
+const sinfo=t=>{$('sinfo').textContent=t},RAD=Math.PI/180;
+addEventListener('deviceorientation',e=>{if(e.alpha!==null)yaw=e.alpha});
+addEventListener('devicemotion',e=>{
+  const a=e.accelerationIncludingGravity;if(!a||a.y===null)return;
+  const n=Math.hypot(a.x,a.y,a.z),v=[a.x,a.y,a.z];
+  shake=shake*.8+Math.abs(n-9.81)*.2;
+  grav=grav?grav.map((g,i)=>g*.85+v[i]*.15):v;
+});
+const tilt=()=>grav?Math.asin(Math.max(-1,Math.min(1,grav[1]/Math.hypot(...grav))))/RAD:null;
+const turn=(a,b)=>Math.abs((a-b+540)%360-180);
+function shoot(){
+  start={yaw,tilt:tilt()};trigger();
+  clearTimeout(timer);timer=setTimeout(()=>{if(rec)shoot()},3000);
 }
-const scanXY=()=>Q.map(q=>[q.d*Math.cos(q.a*Math.PI/180),-q.d*Math.sin(q.a*Math.PI/180)]);
+function scanPoint(d,devTilt){
+  if(devTilt===undefined&&!rec&&!one)return;
+  const t=devTilt??tilt();
+  const again=()=>{if(rec){clearTimeout(timer);timer=setTimeout(shoot,250)}};
+  if(yaw===null||t===null){stopScan();sinfo('Нет данных датчиков. Откройте страницу по https в Chrome и разрешите датчики движения.');return}
+  const moved=start&&start.yaw!==null&&(turn(yaw,start.yaw)>3||Math.abs(tilt()-start.tilt)>3);
+  if($('steady').checked&&(moved||shake>.6)){sinfo('Точка пропущена: держите неподвижнее.');again();return}
+  const el=(devTilt===undefined?t-zero:devTilt*($('sinv').checked?-1:1))*RAD,az=yaw*RAD,r=d+(num($('off').value)||0)/100;
+  C.push([-r*Math.cos(el)*Math.sin(az),r*Math.cos(el)*Math.cos(az),r*Math.sin(el)].map(v=>+v.toFixed(3)));
+  one=false;drawScan();again();
+}
+function stopScan(){
+  const was=rec;rec=one=false;clearTimeout(timer);$('sgo').textContent='▶ Старт';
+  if(was&&ready){const dp=version>=4?[0,...be(seq,4),10,1,0,1,0]:[10,1,1,0];queue=queue.then(()=>send(version>=4?0x27:2,dp)).catch(()=>{})}
+}
 function drawScan(){
+  try{localStorage.cloud=JSON.stringify(C)}catch(e){}
   const c=$('scv'),r=c.getBoundingClientRect(),k0=devicePixelRatio||1,x=c.getContext('2d');
   c.width=r.width*k0;c.height=r.height*k0;x.setTransform(k0,0,0,k0,0,0);
-  const q=scanXY(),H=num($('sh').value)||0,R=Math.max(1,...Q.map(v=>v.d));
-  const k=Math.min(r.width,r.height)/(2.4*R+H);
-  // наклонная проекция: пол сжат по вертикали, стены подняты на заданную высоту
-  const s=(v,z=0)=>[r.width/2+v[0]*k,r.height/2+(v[1]*.6-z+H/2)*k];
-  const path=z=>{x.beginPath();q.forEach((v,i)=>i?x.lineTo(...s(v,z)):x.moveTo(...s(v,z)));x.stroke()};
-  x.lineWidth=2;x.strokeStyle='#17222c';path(0);x.strokeStyle='#2878b5';path(H);
-  x.lineWidth=1;x.strokeStyle='#c5d1da';for(const v of q){x.beginPath();x.moveTo(...s(v));x.lineTo(...s(v,H));x.stroke()}
-  x.fillStyle='#0b7a3e';x.beginPath();x.arc(...s([0,0]),6,0,7);x.fill();
-  sinfo('Точек: '+Q.length+(Q.length?'. Последняя: '+Q[Q.length-1].d.toFixed(2)+' м.':''));
+  const R=Math.max(1,...C.map(p=>Math.hypot(...p))),k=Math.min(r.width,r.height)/(2.2*R)*cam.z;
+  const ca=Math.cos(cam.a),sa=Math.sin(cam.a),ct=Math.cos(cam.t),st=Math.sin(cam.t);
+  const s=([px,py,pz])=>{const u=px*ca-py*sa,v=px*sa+py*ca;return [r.width/2+u*k,r.height/2-(pz*ct+v*st)*k]};
+  [['#c5221f',[1,0,0]],['#0b7a3e',[0,1,0]],['#2878b5',[0,0,1]]].forEach(([col,p])=>{x.strokeStyle=col;x.beginPath();x.moveTo(...s([0,0,0]));x.lineTo(...s(p));x.stroke()});
+  const z=C.map(p=>p[2]),lo=Math.min(...z),span=Math.max(...z)-lo||1;
+  for(const p of C){const [u,v]=s(p);x.fillStyle=`hsl(${240-240*(p[2]-lo)/span},80%,45%)`;x.fillRect(u-2.5,v-2.5,5,5)}
+  $('snum').textContent='Точек: '+C.length+'. Наклон: '+(tilt()===null?'нет':(tilt()-zero).toFixed(1)+'°');
 }
-// Убирает точки, отклоняющиеся от прямой стены меньше чем на 5 см
-function simplify(p){
-  if(p.length<3)return p;
-  const a=p[0],b=p[p.length-1],l=dist(a,b)||1;let max=0,at=0;
-  for(let i=1;i<p.length-1;i++){const d=Math.abs((b[0]-a[0])*(a[1]-p[i][1])-(a[0]-p[i][0])*(b[1]-a[1]))/l;if(d>max)max=d,at=i}
-  return max>.05?[...simplify(p.slice(0,at+1)).slice(0,-1),...simplify(p.slice(at))]:[a,b];
-}
-const showScan=v=>{stopLive();scanOn=v;$('sc').hidden=!v;$('sc').style.display=v?'flex':'none';v?drawScan():draw()};
-$('scan').onclick=()=>{finish(false);showScan(true);if(window.DeviceOrientationEvent&&DeviceOrientationEvent.requestPermission)DeviceOrientationEvent.requestPermission()};
+let drag=null;
+$('scv').onpointerdown=e=>{drag=[e.clientX,e.clientY];$('scv').setPointerCapture(e.pointerId)};
+$('scv').onpointerup=$('scv').onpointercancel=()=>drag=null;
+$('scv').onpointermove=e=>{if(!drag)return;cam.a+=(e.clientX-drag[0])/120;cam.t=Math.max(-1.57,Math.min(1.57,cam.t+(e.clientY-drag[1])/120));drag=[e.clientX,e.clientY];drawScan()};
+$('zoom').oninput=()=>{cam.z=+$('zoom').value;drawScan()};
+const showScan=v=>{stopLive();stopScan();scanOn=v;$('sc').hidden=!v;$('sc').style.display=v?'flex':'none';v?drawScan():draw()};
+$('scan').onclick=()=>{finish(false);showScan(true)};
 $('sclose').onclick=()=>showScan(false);
-$('sgo').onclick=()=>{if(!ready){sinfo('Сначала подключите дальномер.');return}$('live').onclick();sinfo(live?'Сканирую. Поворачивайте медленно.':'Скан остановлен.')};
-$('sone').onclick=()=>{if(!ready){sinfo('Сначала подключите дальномер.');return}stopLive();trigger()};
-$('sundo').onclick=()=>{Q.pop();drawScan()};
-$('sclear').onclick=()=>{Q=[];drawScan()};
-$('sh').oninput=drawScan;
-$('splan').onclick=()=>{
-  if(Q.length<3){sinfo('Нужно хотя бы три точки.');return}
-  const p=scanXY(),half=p.length>>1;
-  commit();S.push({p:[...simplify(p.slice(0,half+1)).slice(0,-1),...simplify(p.slice(half))],c:true,m:[]});showScan(false);fit();
-};
+const need3=()=>{if(!ready)sinfo('Сначала подключите дальномер.');return ready};
+$('sgo').onclick=()=>{if(!need3()||rec)return;rec=true;$('sgo').textContent='● Идёт скан';sinfo('Поворачивайте медленно.');shoot()};
+$('sstop').onclick=()=>{stopScan();sinfo('Остановлено.')};
+$('sone').onclick=()=>{if(!need3())return;stopScan();one=true;start={yaw,tilt:tilt()};trigger()};
+$('szero').onclick=()=>{const t=tilt();if(t===null){sinfo('Акселерометр не отвечает.');return}zero=t;try{localStorage.zero=zero}catch(e){}sinfo('Уровень обнулён.')};
+$('sundo').onclick=()=>{C.pop();drawScan()};
+$('sclear').onclick=()=>{C=[];drawScan()};
+function file(name,text){const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([text],{type:'application/octet-stream'}));a.download=name;a.click()}
+const rows=()=>C.map(p=>p.join(' ')).join('\n')+'\n';
+$('eply').onclick=()=>file('scan.ply',`ply\nformat ascii 1.0\nelement vertex ${C.length}\nproperty float x\nproperty float y\nproperty float z\nend_header\n`+rows());
+$('exyz').onclick=()=>file('scan.xyz',rows());
+$('edxf').onclick=()=>file('scan.dxf',[0,'SECTION',2,'HEADER',9,'$ACADVER',1,'AC1009',9,'$INSUNITS',70,4,0,'ENDSEC',0,'SECTION',2,'ENTITIES',...C.flatMap(p=>[0,'POINT',8,'SCAN',10,p[0]*1000,20,p[1]*1000,30,p[2]*1000]),0,'ENDSEC',0,'EOF'].join('\r\n')+'\r\n');
 $('done').onclick=()=>finish(false);
 $('undo').onclick=()=>{if(draft){draft.p.length>1?draft.p.pop():draft=null;draw()}else if(undo.length){redo.push(snap());load(undo.pop())}};
 $('redo').onclick=()=>{if(redo.length){undo.push(snap());load(redo.pop())}};
@@ -483,7 +504,7 @@ function measurement(d){
     if(r<50||r>50000||Math.abs(r-Math.hypot(up,flat))>5)continue;
     angle=a/10;
     // в профиль идёт луч с углом, в план — расстояние по горизонтали
-    if(profOn)addPoint(r/1000);else onMeasure(flat/1000);
+    if(scanOn)scanPoint(r/1000,angle);else if(profOn)addPoint(r/1000);else onMeasure(flat/1000);
     return;
   }
   // Параметр 4 (gyro_angle): угол в десятых долях градуса
