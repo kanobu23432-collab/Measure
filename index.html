@@ -322,10 +322,20 @@ function drawScan(){
   for(const p of C){const [u,v]=s(p);x.fillStyle=`hsl(${240-240*(p[2]-lo)/span},80%,45%)`;x.fillRect(u-2.5,v-2.5,5,5)}
   $('snum').textContent='Облако 3D. '+($('comp').checked?'Компас: '+(base===null?'нет сигнала':bad?'помехи':off.toFixed(1)+'°')+'. ':'')+'Точек: '+C.length+'. Наклон: '+(tilt()===null?'нет':(tilt()-zero).toFixed(1)+'°');
 }
-let drag=null;
-$('scv').onpointerdown=e=>{drag=[e.clientX,e.clientY];$('scv').setPointerCapture(e.pointerId)};
-$('scv').onpointerup=$('scv').onpointercancel=()=>drag=null;
-$('scv').onpointermove=e=>{if(!drag)return;cam.a+=(e.clientX-drag[0])/120;cam.t=Math.max(-1.57,Math.min(1.57,cam.t+(e.clientY-drag[1])/120));drag=[e.clientX,e.clientY];drawScan()};
+// Один палец вращает, два пальца (или колёсико мыши) меняют масштаб
+const touch=new Map();let spread=0;
+const gap=()=>{const [a,b]=[...touch.values()];return Math.hypot(a[0]-b[0],a[1]-b[1])};
+const setZoom=z=>{cam.z=Math.max(.3,Math.min(5,z));$('zoom').value=cam.z;drawScan()};
+$('scv').onpointerdown=e=>{$('scv').setPointerCapture(e.pointerId);touch.set(e.pointerId,[e.clientX,e.clientY]);if(touch.size===2)spread=gap()};
+$('scv').onpointerup=$('scv').onpointercancel=e=>touch.delete(e.pointerId);
+$('scv').onpointermove=e=>{
+  const old=touch.get(e.pointerId);if(!old)return;
+  touch.set(e.pointerId,[e.clientX,e.clientY]);
+  if(touch.size===2){const n=gap();if(spread)setZoom(cam.z*n/spread);spread=n;return}
+  if(touch.size>2)return;
+  cam.a+=(e.clientX-old[0])/120;cam.t=Math.max(-1.57,Math.min(1.57,cam.t+(e.clientY-old[1])/120));drawScan();
+};
+$('scv').onwheel=e=>{e.preventDefault();setZoom(cam.z*(e.deltaY<0?1.15:.87))};
 $('zoom').oninput=()=>{cam.z=+$('zoom').value;drawScan()};
 const showScan=v=>{stopLive();stopScan();scanOn=v;$('sc').hidden=!v;$('sc').style.display=v?'flex':'none';v?drawScan():draw()};
 $('scan').onclick=()=>{finish(false);showScan(true)};
