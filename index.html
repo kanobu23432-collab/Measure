@@ -317,7 +317,7 @@ function drawScan(){
   try{localStorage.cloud=JSON.stringify(C)}catch(e){}
   const c=$('scv'),r=c.getBoundingClientRect(),k0=devicePixelRatio||1,x=c.getContext('2d');
   c.width=r.width*k0;c.height=r.height*k0;x.setTransform(k0,0,0,k0,0,0);
-  const R=Math.max(1,...C.map(p=>Math.hypot(...p))),k=Math.min(r.width,r.height)/(2.2*R)*cam.z;
+  const R=Math.max(1,...C.map(p=>Math.hypot(p[0],p[1],p[2]))),k=Math.min(r.width,r.height)/(2.2*R)*cam.z;
   const ca=Math.cos(cam.a),sa=Math.sin(cam.a),ct=Math.cos(cam.t),st=Math.sin(cam.t);
   const s=([px,py,pz])=>{const u=px*ca-py*sa,v=px*sa+py*ca;return [r.width/2+u*k,r.height/2-(pz*ct+v*st)*k]};
   x.fillStyle='#000';x.beginPath();x.arc(...s([0,0,0]),7,0,7);x.fill();
