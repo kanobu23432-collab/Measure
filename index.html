@@ -23,12 +23,12 @@ pre{font-size:11px;max-height:80px;overflow:auto;white-space:pre-wrap;word-break
 <div id="sc" hidden style="position:fixed;inset:0;background:#fff;z-index:5;flex-direction:column">
 <div style="display:flex;flex-wrap:wrap;gap:6px;padding:8px;background:#e9eef2;align-items:center">
 <button id="sgo">▶ Старт</button><button id="sstop">■ Стоп</button><button id="sone">Точка</button><button id="sundo">Убрать точку</button><button id="sclear">Очистить</button><button id="sclose">Закрыть</button>
-<button id="smark">Метка начала</button><label><input type="checkbox" id="comp" checked> Поправка по компасу</label><button id="szero">Обнулить уровень</button><button id="eply">PLY</button><button id="exyz">XYZ</button><button id="edxf">DXF</button>
-<label><input type="checkbox" id="steady" checked> Только без тряски</label>
+<button id="smark">Метка начала</button><details style="flex-basis:100%"><summary>Настройки и экспорт</summary><div class="row" style="align-items:center"><label><input type="checkbox" id="comp" checked> Поправка по компасу</label><button id="szero">Обнулить уровень</button><button id="eply">PLY</button><button id="exyz">XYZ</button><button id="edxf">DXF</button>
+<label><input type="checkbox" id="steady"> Только без тряски</label>
 <label><input type="checkbox" id="sinv"> Перевернуть угол прибора</label>
 <label>Смещение, см <input id="off" inputmode="decimal" value="0" style="width:60px"></label>
 <label>Масштаб <input id="zoom" type="range" min="0.3" max="5" step="0.1" value="1"></label>
-<span id="snum" style="flex-basis:100%"></span><span id="sinfo" style="flex-basis:100%"></span></div>
+</div></details><span id="snum" style="flex-basis:100%"></span><span id="sinfo" style="flex-basis:100%"></span></div>
 <canvas id="scv" style="flex:1;min-height:0;width:100%;touch-action:none"></canvas></div>
 <div id="prof" hidden style="position:fixed;inset:0;background:#fff;z-index:5;flex-direction:column">
 <div style="display:flex;flex-wrap:wrap;gap:6px;padding:8px;background:#e9eef2;align-items:center">
@@ -296,13 +296,15 @@ function shoot(){
   start={yaw,tilt:tilt()};trigger();
   clearTimeout(timer);timer=setTimeout(()=>{if(rec)shoot()},3000);
 }
+let answers=0,skipped=0;
 function scanPoint(d,devTilt){
   if(devTilt===undefined&&!rec&&!one)return;
+  answers++;
   const t=devTilt??tilt();
   const again=()=>{if(rec){clearTimeout(timer);timer=setTimeout(shoot,250)}};
   if(yaw===null||t===null){stopScan();sinfo('Нет данных датчиков. Откройте страницу по https в Chrome и разрешите датчики движения.');return}
   const moved=start&&start.yaw!==null&&(turn(yaw,start.yaw)>3||Math.abs(tilt()-start.tilt)>3);
-  if($('steady').checked&&(moved||shake>.6)){sinfo('Точка пропущена: держите неподвижнее.');again();return}
+  if($('steady').checked&&(moved||shake>.6)){skipped++;drawScan();sinfo('Точка пропущена: держите неподвижнее.');again();return}
   const el=(devTilt===undefined?t-zero:devTilt*($('sinv').checked?-1:1))*RAD,az=yaw*RAD,r=d+(num($('off').value)||0)/100;
   C.push([-r*Math.cos(el)*Math.sin(az),r*Math.cos(el)*Math.cos(az),r*Math.sin(el)].map(v=>+v.toFixed(3)).concat(Date.now()));
   one=false;drawScan();again();
@@ -318,9 +320,10 @@ function drawScan(){
   const R=Math.max(1,...C.map(p=>Math.hypot(...p))),k=Math.min(r.width,r.height)/(2.2*R)*cam.z;
   const ca=Math.cos(cam.a),sa=Math.sin(cam.a),ct=Math.cos(cam.t),st=Math.sin(cam.t);
   const s=([px,py,pz])=>{const u=px*ca-py*sa,v=px*sa+py*ca;return [r.width/2+u*k,r.height/2-(pz*ct+v*st)*k]};
+  x.fillStyle='#000';x.beginPath();x.arc(...s([0,0,0]),7,0,7);x.fill();
   const z=C.map(p=>p[2]),lo=Math.min(...z),span=Math.max(...z)-lo||1;
   for(const p of C){const [u,v]=s(p);x.fillStyle=`hsl(${240-240*(p[2]-lo)/span},80%,45%)`;x.fillRect(u-2.5,v-2.5,5,5)}
-  $('snum').textContent='Облако 3D. '+($('comp').checked?'Компас: '+(base===null?'нет сигнала':bad?'помехи':off.toFixed(1)+'°')+'. ':'')+'Точек: '+C.length+'. Наклон: '+(tilt()===null?'нет':(tilt()-zero).toFixed(1)+'°');
+  $('snum').textContent='Облако 3D. '+($('comp').checked?'Компас: '+(base===null?'нет сигнала':bad?'помехи':off.toFixed(1)+'°')+'. ':'')+'Точек: '+C.length+'. Замеров от прибора: '+answers+', пропущено: '+skipped+'. Наклон: '+(tilt()===null?'нет':(tilt()-zero).toFixed(1)+'°');
 }
 // Один палец вращает, два пальца (или колёсико мыши) меняют масштаб
 const touch=new Map();let spread=0;
@@ -355,7 +358,7 @@ $('smark').onclick=()=>{
 };
 $('comp').onchange=()=>{base=null;off=0};
 $('sundo').onclick=()=>{C.pop();drawScan()};
-$('sclear').onclick=()=>{C=[];drawScan()};
+$('sclear').onclick=()=>{answers=skipped=0;C=[];drawScan()};
 function file(name,text){const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([text],{type:'application/octet-stream'}));a.download=name;a.click()}
 const rows=()=>C.map(p=>p.slice(0,3).join(' ')).join('\n')+'\n';
 $('eply').onclick=()=>file('scan.ply',`ply\nformat ascii 1.0\nelement vertex ${C.length}\nproperty float x\nproperty float y\nproperty float z\nend_header\n`+rows());
